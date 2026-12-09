@@ -12,6 +12,7 @@ find_package(sensor_msgs REQUIRED)
 
 add_executable(cone_drive
   src/cone_drive.cpp
+  src/main.cpp
 )
 
 target_include_directories(cone_drive PUBLIC
