@@ -6,18 +6,13 @@
 #include <optional>
 #include <vector>
 
+#include "cone_drive/arc_planner.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 
 namespace cone_drive
 {
-
-struct Point2D
-{
-  double x;
-  double y;
-};
 
 class ConeDrive : public rclcpp::Node
 {

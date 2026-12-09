@@ -11,6 +11,7 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 
 add_executable(cone_drive
+  src/arc_planner.cpp
   src/cone_drive.cpp
   src/main.cpp
 )
