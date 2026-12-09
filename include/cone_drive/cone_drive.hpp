@@ -38,9 +38,12 @@ class ConeDrive : public rclcpp::Node
 {
 public:
   ConeDrive();
+  void stop_robot();
 
 private:
   void declare_parameters();
+  void declare_driving_parameters();
+  void declare_planner_parameters();
   void on_scan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg);
   void on_timer();
   bool is_scan_timed_out() const;
@@ -49,6 +52,7 @@ private:
     const sensor_msgs::msg::LaserScan & scan) const;
   void update_entry_markers(const Point2D & pt, ScanSummary & summary) const;
   void update_track_state(const ScanSummary & summary);
+  void set_state(TrackState next, const char * name);
 
   std::pair<double, double> compute_active_command() const;
   std::pair<double, double> compute_entry_command() const;
@@ -59,7 +63,7 @@ private:
   void publish_velocity(double linear_x, double angular_z);
 
   double look_distance_{0.68};
-  double fov_rad_{2.0944};
+  double half_fov_rad_{2.0944};
   double lidar_x_offset_{-0.032};
   double speed_max_{0.21};
   double speed_min_{0.09};
