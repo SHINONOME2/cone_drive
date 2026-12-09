@@ -13,6 +13,12 @@ using namespace std::chrono_literals;
 namespace cone_drive
 {
 
+namespace
+{
+constexpr double kControlPeriodSec = 0.05;
+constexpr double kFinishFovRad = 78.0 * M_PI / 180.0;
+}  // namespace
+
 ConeDrive::ConeDrive()
 : Node("cone_drive")
 {
@@ -28,14 +34,18 @@ ConeDrive::ConeDrive()
 void ConeDrive::declare_parameters()
 {
   look_distance_ = this->declare_parameter("look_distance", 0.68);
-  const double fov_deg = this->declare_parameter("fov_deg", 120.0);
-  fov_rad_ = fov_deg * M_PI / 180.0;
+  fov_rad_ = this->declare_parameter("fov_deg", 120.0) * M_PI / 180.0;
   lidar_x_offset_ = this->declare_parameter("lidar_x_offset", -0.032);
   speed_max_ = this->declare_parameter("speed_max", 0.21);
   speed_min_ = this->declare_parameter("speed_min", 0.09);
+  entry_speed_ = this->declare_parameter("entry_speed", 0.16);
   curvature_slowdown_ = this->declare_parameter("curvature_slowdown", 4.0);
   max_angular_speed_ = this->declare_parameter("max_angular_speed", 2.6);
   scan_timeout_ = this->declare_parameter("scan_timeout", 0.50);
+  finish_look_dist_ = this->declare_parameter("finish_look_dist", 0.58);
+  min_track_distance_ = this->declare_parameter("min_track_distance", 1.20);
+  exit_clear_distance_ = this->declare_parameter("exit_clear_distance", 0.28);
+  exit_confirm_scans_ = this->declare_parameter("exit_confirm_scans", 2);
 
   PlannerConfig cfg;
   cfg.arc_length = this->declare_parameter("arc_length", 0.36);
@@ -46,10 +56,11 @@ void ConeDrive::declare_parameters()
 
 void ConeDrive::on_scan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
 {
-  const ScanSummary summary = extract_scan_summary(*msg);
-  latest_arc_ = planner_.select_best_arc(summary.obstacle_points, prev_curvature_);
+  latest_summary_ = extract_scan_summary(*msg);
+  update_track_state(latest_summary_);
+  latest_arc_ = planner_.select_best_arc(
+    latest_summary_.obstacle_points, prev_curvature_);
   prev_curvature_ = latest_arc_.curvature;
-  latest_body_clearance_ = summary.min_body_clearance;
   last_scan_time_ = this->now();
   has_scan_ = true;
 }
@@ -64,16 +75,17 @@ bool ConeDrive::is_scan_timed_out() const
 
 void ConeDrive::on_timer()
 {
-  if (is_scan_timed_out()) {
+  if (state_ == TrackState::FINISHED || is_scan_timed_out()) {
     publish_velocity(0.0, 0.0);
-    RCLCPP_WARN_THROTTLE(
-      this->get_logger(), *this->get_clock(), 1000,
-      "Scan timeout detected; stopping robot.");
+    if (state_ == TrackState::FINISHED && !finish_logged_) {
+      finish_logged_ = true;
+      RCLCPP_INFO(this->get_logger(), "Track finished; robot stopped safely.");
+    }
     return;
   }
-  const auto [linear_x, angular_z] =
-    compute_velocity_command(latest_arc_, latest_body_clearance_);
+  const auto [linear_x, angular_z] = compute_active_command();
   publish_velocity(linear_x, angular_z);
+  advance_distance_state(linear_x, kControlPeriodSec);
 }
 
 ScanSummary ConeDrive::extract_scan_summary(
@@ -86,15 +98,83 @@ ScanSummary ConeDrive::extract_scan_summary(
       continue;
     }
     const double raw_theta = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
-    const double x = r * std::cos(raw_theta) + lidar_x_offset_;
-    const double y = r * std::sin(raw_theta);
-    const double rb = std::hypot(x, y);
-    if (std::abs(std::atan2(y, x)) <= fov_rad_) {
-      summary.obstacle_points.push_back(Point2D{x, y});
+    const Point2D pt{r * std::cos(raw_theta) + lidar_x_offset_, r * std::sin(raw_theta)};
+    const double rb = std::hypot(pt.x, pt.y);
+    const double thb = std::atan2(pt.y, pt.x);
+    if (std::abs(thb) <= fov_rad_) {
+      summary.obstacle_points.push_back(pt);
       summary.min_body_clearance = std::min(summary.min_body_clearance, rb);
+      if (rb <= finish_look_dist_ && std::abs(thb) <= kFinishFovRad) {
+        ++summary.near_front_count;
+      }
+      update_entry_markers(pt, summary);
     }
   }
   return summary;
+}
+
+void ConeDrive::update_entry_markers(const Point2D & pt, ScanSummary & summary) const
+{
+  if (pt.x >= 0.0 && pt.x <= 0.35 && pt.y >= 0.05 && pt.y <= 0.35) {
+    summary.flank_left = true;
+  }
+  if (pt.x >= 0.0 && pt.x <= 0.35 && pt.y <= -0.05 && pt.y >= -0.35) {
+    summary.flank_right = true;
+  }
+  if (pt.x > 0.05 && pt.y >= 0.04 && pt.y <= 0.35) {
+    if (!summary.entry_left || pt.x < summary.entry_left->x) {
+      summary.entry_left = pt;
+    }
+  }
+  if (pt.x > 0.05 && pt.y <= -0.04 && pt.y >= -0.35) {
+    if (!summary.entry_right || pt.x < summary.entry_right->x) {
+      summary.entry_right = pt;
+    }
+  }
+}
+
+void ConeDrive::update_track_state(const ScanSummary & summary)
+{
+  if (state_ == TrackState::WAIT_TRACK) {
+    if (summary.flank_left && summary.flank_right) {
+      state_ = TrackState::IN_TRACK;
+    }
+    return;
+  }
+  if (state_ == TrackState::IN_TRACK) {
+    no_cone_scans_ = (summary.near_front_count == 0) ? (no_cone_scans_ + 1) : 0;
+    if (in_track_distance_ >= min_track_distance_ && no_cone_scans_ >= exit_confirm_scans_) {
+      state_ = TrackState::EXITING;
+      exit_distance_ = 0.0;
+    }
+    return;
+  }
+  if (state_ == TrackState::EXITING && summary.near_front_count >= 2) {
+    state_ = TrackState::IN_TRACK;
+    no_cone_scans_ = 0;
+  }
+}
+
+std::pair<double, double> ConeDrive::compute_active_command() const
+{
+  if (state_ == TrackState::WAIT_TRACK) {
+    return compute_entry_command();
+  }
+  if (state_ == TrackState::EXITING) {
+    return {std::min(speed_max_, 0.18), 0.0};
+  }
+  return compute_velocity_command(latest_arc_, latest_summary_.min_body_clearance);
+}
+
+std::pair<double, double> ConeDrive::compute_entry_command() const
+{
+  if (latest_summary_.entry_left && latest_summary_.entry_right) {
+    const double mx = 0.5 * (latest_summary_.entry_left->x + latest_summary_.entry_right->x);
+    const double my = 0.5 * (latest_summary_.entry_left->y + latest_summary_.entry_right->y);
+    const double heading = std::atan2(my, std::max(mx, 0.1));
+    return {entry_speed_, std::clamp(1.5 * heading, -1.5, 1.5)};
+  }
+  return {entry_speed_, 0.0};
 }
 
 std::pair<double, double> ConeDrive::compute_velocity_command(
@@ -113,6 +193,18 @@ std::pair<double, double> ConeDrive::compute_velocity_command(
     linear_x *= scale;
   }
   return {linear_x, angular_z};
+}
+
+void ConeDrive::advance_distance_state(double linear_x, double dt)
+{
+  if (state_ == TrackState::IN_TRACK) {
+    in_track_distance_ += linear_x * dt;
+  } else if (state_ == TrackState::EXITING) {
+    exit_distance_ += linear_x * dt;
+    if (exit_distance_ >= exit_clear_distance_) {
+      state_ = TrackState::FINISHED;
+    }
+  }
 }
 
 void ConeDrive::publish_velocity(double linear_x, double angular_z)
