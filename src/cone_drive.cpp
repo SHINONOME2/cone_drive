@@ -41,7 +41,7 @@ void ConeDrive::declare_parameters()
   entry_speed_ = this->declare_parameter("entry_speed", 0.16);
   curvature_slowdown_ = this->declare_parameter("curvature_slowdown", 4.0);
   max_angular_speed_ = this->declare_parameter("max_angular_speed", 2.6);
-  scan_timeout_ = this->declare_parameter("scan_timeout", 0.50);
+  scan_timeout_ = this->declare_parameter("scan_timeout", 0.80);
   finish_look_dist_ = this->declare_parameter("finish_look_dist", 0.58);
   min_track_distance_ = this->declare_parameter("min_track_distance", 1.20);
   exit_clear_distance_ = this->declare_parameter("exit_clear_distance", 0.28);

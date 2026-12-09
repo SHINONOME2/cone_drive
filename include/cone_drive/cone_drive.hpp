@@ -66,7 +66,7 @@ private:
   double entry_speed_{0.16};
   double curvature_slowdown_{4.0};
   double max_angular_speed_{2.6};
-  double scan_timeout_{0.50};
+  double scan_timeout_{0.80};
   double finish_look_dist_{0.58};
   double min_track_distance_{1.20};
   double exit_clear_distance_{0.28};
