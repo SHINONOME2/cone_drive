@@ -2,13 +2,14 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>cone_drive</name>
-  <version>0.0.0</version>
-  <description>Cone drive package</description>
-  <maintainer email="ritb04@todo.todo">ritb04</maintainer>
-  <license>TODO: License declaration</license>
+  <version>0.1.0</version>
+  <description>Autonomous S-shaped cone track navigation node for TurtleBot3 Burger using 2D LiDAR.</description>
+  <maintainer email="ritb04@sch.ac.kr">ritb04</maintainer>
+  <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
+  <depend>geometry_msgs</depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
 
