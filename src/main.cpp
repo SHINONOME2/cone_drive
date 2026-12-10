@@ -8,7 +8,10 @@
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<cone_drive::ConeDrive>());
+  auto node = std::make_shared<cone_drive::ConeDrive>();
+  node->get_node_base_interface()->get_context()->add_pre_shutdown_callback(
+    [node]() {node->stop_robot();});
+  rclcpp::spin(node);
   rclcpp::shutdown();
   return 0;
 }

@@ -33,8 +33,14 @@ ConeDrive::ConeDrive()
 
 void ConeDrive::declare_parameters()
 {
+  declare_driving_parameters();
+  declare_planner_parameters();
+}
+
+void ConeDrive::declare_driving_parameters()
+{
   look_distance_ = this->declare_parameter("look_distance", 0.68);
-  fov_rad_ = this->declare_parameter("fov_deg", 120.0) * M_PI / 180.0;
+  half_fov_rad_ = this->declare_parameter("half_fov_deg", 120.0) * M_PI / 180.0;
   lidar_x_offset_ = this->declare_parameter("lidar_x_offset", -0.032);
   speed_max_ = this->declare_parameter("speed_max", 0.21);
   speed_min_ = this->declare_parameter("speed_min", 0.09);
@@ -46,11 +52,16 @@ void ConeDrive::declare_parameters()
   min_track_distance_ = this->declare_parameter("min_track_distance", 1.20);
   exit_clear_distance_ = this->declare_parameter("exit_clear_distance", 0.28);
   exit_confirm_scans_ = this->declare_parameter("exit_confirm_scans", 2);
+}
 
+void ConeDrive::declare_planner_parameters()
+{
   PlannerConfig cfg;
   cfg.arc_length = this->declare_parameter("arc_length", 0.36);
   cfg.max_curvature = this->declare_parameter("max_curvature", 3.2);
   cfg.smoothness_weight = this->declare_parameter("smoothness_weight", 0.005);
+  cfg.min_clearance_cap = this->declare_parameter("min_clearance_cap", 0.25);
+  cfg.safety_radius = this->declare_parameter("safety_radius", 0.12);
   planner_ = ArcPlanner(cfg);
 }
 
@@ -101,7 +112,7 @@ ScanSummary ConeDrive::extract_scan_summary(
     const Point2D pt{r * std::cos(raw_theta) + lidar_x_offset_, r * std::sin(raw_theta)};
     const double rb = std::hypot(pt.x, pt.y);
     const double thb = std::atan2(pt.y, pt.x);
-    if (std::abs(thb) <= fov_rad_) {
+    if (std::abs(thb) <= half_fov_rad_) {
       summary.obstacle_points.push_back(pt);
       summary.min_body_clearance = std::min(summary.min_body_clearance, rb);
       if (rb <= finish_look_dist_ && std::abs(thb) <= kFinishFovRad) {
@@ -133,24 +144,30 @@ void ConeDrive::update_entry_markers(const Point2D & pt, ScanSummary & summary) 
   }
 }
 
+void ConeDrive::set_state(TrackState next, const char * name)
+{
+  state_ = next;
+  RCLCPP_INFO(this->get_logger(), "State -> %s", name);
+}
+
 void ConeDrive::update_track_state(const ScanSummary & summary)
 {
   if (state_ == TrackState::WAIT_TRACK) {
     if (summary.flank_left && summary.flank_right) {
-      state_ = TrackState::IN_TRACK;
+      set_state(TrackState::IN_TRACK, "IN_TRACK");
     }
     return;
   }
   if (state_ == TrackState::IN_TRACK) {
     no_cone_scans_ = (summary.near_front_count == 0) ? (no_cone_scans_ + 1) : 0;
     if (in_track_distance_ >= min_track_distance_ && no_cone_scans_ >= exit_confirm_scans_) {
-      state_ = TrackState::EXITING;
+      set_state(TrackState::EXITING, "EXITING");
       exit_distance_ = 0.0;
     }
     return;
   }
   if (state_ == TrackState::EXITING && summary.near_front_count >= 2) {
-    state_ = TrackState::IN_TRACK;
+    set_state(TrackState::IN_TRACK, "IN_TRACK (cones reappeared)");
     no_cone_scans_ = 0;
   }
 }
@@ -202,7 +219,7 @@ void ConeDrive::advance_distance_state(double linear_x, double dt)
   } else if (state_ == TrackState::EXITING) {
     exit_distance_ += linear_x * dt;
     if (exit_distance_ >= exit_clear_distance_) {
-      state_ = TrackState::FINISHED;
+      set_state(TrackState::FINISHED, "FINISHED");
     }
   }
 }
@@ -214,6 +231,11 @@ void ConeDrive::publish_velocity(double linear_x, double angular_z)
   cmd.twist.linear.x = linear_x;
   cmd.twist.angular.z = angular_z;
   cmd_pub_->publish(cmd);
+}
+
+void ConeDrive::stop_robot()
+{
+  publish_velocity(0.0, 0.0);
 }
 
 }  // namespace cone_drive

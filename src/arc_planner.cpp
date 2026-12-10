@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
+#include <vector>
 
 namespace cone_drive
 {
@@ -72,6 +74,17 @@ std::pair<double, double> ArcPlanner::evaluate_arc(
   return {bottleneck, mean_clear};
 }
 
+double ArcPlanner::score_arc(
+  double bottleneck, double mean_clear,
+  double curvature, double prev_curvature) const
+{
+  const double violation = std::max(0.0, config_.safety_radius - bottleneck);
+  return std::min(bottleneck, config_.min_clearance_cap) + 0.35 * mean_clear -
+         0.002 * std::abs(curvature) -
+         config_.smoothness_weight * std::abs(curvature - prev_curvature) -
+         config_.safety_weight * violation;
+}
+
 ArcCommand ArcPlanner::select_best_arc(
   const std::vector<Point2D> & points,
   double prev_curvature) const
@@ -84,8 +97,7 @@ ArcCommand ArcPlanner::select_best_arc(
   for (std::size_t i = 0; i < curvatures_.size(); ++i) {
     const auto [bottleneck, mean_clear] = evaluate_arc(candidate_arcs_[i], points);
     const double kap = curvatures_[i];
-    const double score = std::min(bottleneck, config_.min_clearance_cap) + 0.35 * mean_clear -
-      0.002 * std::abs(kap) - config_.smoothness_weight * std::abs(kap - prev_curvature);
+    const double score = score_arc(bottleneck, mean_clear, kap, prev_curvature);
     if (score > best_score) {
       best_score = score;
       best = ArcCommand{kap, bottleneck};
