@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -15,6 +16,7 @@ namespace cone_drive
 ConeDrive::ConeDrive()
 : Node("cone_drive")
 {
+  declare_parameters();
   last_scan_time_ = this->now();
   scan_sub_ = this->create_subscription<sensor_msgs::msg::LaserScan>(
     "/scan", rclcpp::SensorDataQoS(),
@@ -23,11 +25,31 @@ ConeDrive::ConeDrive()
   control_timer_ = this->create_wall_timer(50ms, [this]() {on_timer();});
 }
 
+void ConeDrive::declare_parameters()
+{
+  look_distance_ = this->declare_parameter("look_distance", 0.68);
+  const double fov_deg = this->declare_parameter("fov_deg", 120.0);
+  fov_rad_ = fov_deg * M_PI / 180.0;
+  lidar_x_offset_ = this->declare_parameter("lidar_x_offset", -0.032);
+  speed_max_ = this->declare_parameter("speed_max", 0.21);
+  speed_min_ = this->declare_parameter("speed_min", 0.09);
+  curvature_slowdown_ = this->declare_parameter("curvature_slowdown", 4.0);
+  max_angular_speed_ = this->declare_parameter("max_angular_speed", 2.6);
+  scan_timeout_ = this->declare_parameter("scan_timeout", 0.50);
+
+  PlannerConfig cfg;
+  cfg.arc_length = this->declare_parameter("arc_length", 0.36);
+  cfg.max_curvature = this->declare_parameter("max_curvature", 3.2);
+  cfg.smoothness_weight = this->declare_parameter("smoothness_weight", 0.005);
+  planner_ = ArcPlanner(cfg);
+}
+
 void ConeDrive::on_scan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
 {
-  const std::vector<Point2D> points = extract_front_points(*msg);
-  latest_target_ = find_widest_gap_center(points);
-  latest_point_count_ = points.size();
+  const ScanSummary summary = extract_scan_summary(*msg);
+  latest_arc_ = planner_.select_best_arc(summary.obstacle_points, prev_curvature_);
+  prev_curvature_ = latest_arc_.curvature;
+  latest_body_clearance_ = summary.min_body_clearance;
   last_scan_time_ = this->now();
   has_scan_ = true;
 }
@@ -49,52 +71,48 @@ void ConeDrive::on_timer()
       "Scan timeout detected; stopping robot.");
     return;
   }
-
-  double angular_z = 0.0;
-  if (latest_target_) {
-    const double heading = std::atan2(latest_target_->y, latest_target_->x);
-    angular_z = kp_ * heading;
-  }
-  publish_velocity(speed_, angular_z);
+  const auto [linear_x, angular_z] =
+    compute_velocity_command(latest_arc_, latest_body_clearance_);
+  publish_velocity(linear_x, angular_z);
 }
 
-std::vector<Point2D> ConeDrive::extract_front_points(
+ScanSummary ConeDrive::extract_scan_summary(
   const sensor_msgs::msg::LaserScan & scan) const
 {
-  std::vector<Point2D> points;
+  ScanSummary summary;
   for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
-    const double range = scan.ranges[i];
-    if (!std::isfinite(range) || range < 0.16 || range > look_distance_) {
+    const double r = scan.ranges[i];
+    if (!std::isfinite(r) || r < 0.12 || r > look_distance_) {
       continue;
     }
-    const double theta = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
-    const Point2D pt{range * std::cos(theta), range * std::sin(theta)};
-    if (pt.x > 0.0) {
-      points.push_back(pt);
+    const double raw_theta = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
+    const double x = r * std::cos(raw_theta) + lidar_x_offset_;
+    const double y = r * std::sin(raw_theta);
+    const double rb = std::hypot(x, y);
+    if (std::abs(std::atan2(y, x)) <= fov_rad_) {
+      summary.obstacle_points.push_back(Point2D{x, y});
+      summary.min_body_clearance = std::min(summary.min_body_clearance, rb);
     }
   }
-  std::sort(
-    points.begin(), points.end(), [](const Point2D & a, const Point2D & b) {
-      return std::atan2(a.y, a.x) < std::atan2(b.y, b.x);
-    });
-  return points;
+  return summary;
 }
 
-std::optional<Point2D> ConeDrive::find_widest_gap_center(
-  const std::vector<Point2D> & front_points) const
+std::pair<double, double> ConeDrive::compute_velocity_command(
+  const ArcCommand & arc,
+  double min_body_clearance) const
 {
-  std::optional<Point2D> center;
-  double widest_gap = min_gap_;
-  for (std::size_t i = 0; i + 1 < front_points.size(); ++i) {
-    const Point2D & right_pt = front_points[i];
-    const Point2D & left_pt = front_points[i + 1];
-    const double gap = std::hypot(right_pt.x - left_pt.x, right_pt.y - left_pt.y);
-    if (gap > widest_gap) {
-      widest_gap = gap;
-      center = Point2D{0.5 * (right_pt.x + left_pt.x), 0.5 * (right_pt.y + left_pt.y)};
-    }
+  const double curv_factor = std::max(0.0, 1.0 - std::abs(arc.curvature) / curvature_slowdown_);
+  const double effective_clear = std::min(arc.min_clearance, min_body_clearance);
+  const double clear_factor = std::clamp((effective_clear - 0.11) / 0.06, 0.0, 1.0);
+  double linear_x =
+    speed_min_ + (speed_max_ - speed_min_) * curv_factor * (0.45 + 0.55 * clear_factor);
+  double angular_z = arc.curvature * linear_x;
+  if (std::abs(angular_z) > max_angular_speed_) {
+    const double scale = max_angular_speed_ / std::abs(angular_z);
+    angular_z *= scale;
+    linear_x *= scale;
   }
-  return center;
+  return {linear_x, angular_z};
 }
 
 void ConeDrive::publish_velocity(double linear_x, double angular_z)
