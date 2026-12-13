@@ -72,7 +72,7 @@ void ConeDrive::declare_script_parameters()
 {
   script_enabled_ = this->declare_parameter("script_enabled", true);
   cone_spacing_ = this->declare_parameter("cone_spacing", 0.20);
-  turn1_cones_ = this->declare_parameter("turn1_cones", 8.0);
+  turn1_cones_ = this->declare_parameter("turn1_cones", 7.5);
   turn2_cones_ = this->declare_parameter("turn2_cones", 6.0);
   turn1_deg_ = this->declare_parameter("turn1_deg", -70.0);
   turn2_deg_ = this->declare_parameter("turn2_deg", 00.0);

@@ -31,3 +31,9 @@ ros2 topic pub --once /cmd_vel geometry_msgs/msg/TwistStamped '{}'
 | `speed_min` | `0.09` | Minimum turning speed (m/s) |
 | `scan_timeout` | `0.80` | Safety stop timeout without `/scan` (s) |
 | `exit_clear_distance` | `0.28` | Roll-through distance past last cone (m) |
+
+## Scripted turns
+- `turn1_cones` / `turn1_deg`: after this many cones (0.20 m each) the robot rotates in place by this angle (negative = right).
+- `turn2_cones` / `turn2_deg`: the same for the second turn (0 degrees means no second turn).
+- `turn_speed`, `turn_scale`: rotation speed and angle calibration.
+- `script_enabled:=false` turns the scripted turns off and uses the arc planner only.
