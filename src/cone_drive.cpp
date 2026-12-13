@@ -34,6 +34,8 @@ ConeDrive::ConeDrive()
 void ConeDrive::declare_parameters()
 {
   declare_driving_parameters();
+  declare_lane_parameters();
+  declare_script_parameters();
   declare_planner_parameters();
 }
 
@@ -52,6 +54,30 @@ void ConeDrive::declare_driving_parameters()
   min_track_distance_ = this->declare_parameter("min_track_distance", 1.20);
   exit_clear_distance_ = this->declare_parameter("exit_clear_distance", 0.28);
   exit_confirm_scans_ = this->declare_parameter("exit_confirm_scans", 2);
+  gap_bridge_max_ = this->declare_parameter("gap_bridge_max", 0.26);
+  gap_bridge_step_ = this->declare_parameter("gap_bridge_step", 0.04);
+}
+
+void ConeDrive::declare_lane_parameters()
+{
+  use_lane_follow_ = this->declare_parameter("use_lane_follow", false);
+  lane_smoothing_ = this->declare_parameter("lane_smoothing", 0.6);
+  lane_config_.lane_half_width = this->declare_parameter("lane_half_width", 0.20);
+  lane_config_.min_lookahead = this->declare_parameter("lane_min_lookahead", 0.30);
+  lane_config_.repulsion_gain = this->declare_parameter("repulsion_gain", 6.0);
+  lane_config_.heading_hold_gain = this->declare_parameter("heading_hold_gain", 2.0);
+}
+
+void ConeDrive::declare_script_parameters()
+{
+  script_enabled_ = this->declare_parameter("script_enabled", true);
+  cone_spacing_ = this->declare_parameter("cone_spacing", 0.20);
+  turn1_cones_ = this->declare_parameter("turn1_cones", 8.0);
+  turn2_cones_ = this->declare_parameter("turn2_cones", 6.0);
+  turn1_deg_ = this->declare_parameter("turn1_deg", -70.0);
+  turn2_deg_ = this->declare_parameter("turn2_deg", 00.0);
+  turn_speed_ = this->declare_parameter("turn_speed", 0.8);
+  turn_scale_ = this->declare_parameter("turn_scale", 1.0);
 }
 
 void ConeDrive::declare_planner_parameters()
@@ -62,6 +88,7 @@ void ConeDrive::declare_planner_parameters()
   cfg.smoothness_weight = this->declare_parameter("smoothness_weight", 0.005);
   cfg.min_clearance_cap = this->declare_parameter("min_clearance_cap", 0.25);
   cfg.safety_radius = this->declare_parameter("safety_radius", 0.12);
+  max_curvature_ = cfg.max_curvature;
   planner_ = ArcPlanner(cfg);
 }
 
@@ -69,11 +96,36 @@ void ConeDrive::on_scan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
 {
   latest_summary_ = extract_scan_summary(*msg);
   update_track_state(latest_summary_);
-  latest_arc_ = planner_.select_best_arc(
-    latest_summary_.obstacle_points, prev_curvature_);
+  latest_arc_ = plan_arc(latest_summary_.obstacle_points);
   prev_curvature_ = latest_arc_.curvature;
   last_scan_time_ = this->now();
   has_scan_ = true;
+}
+
+ArcCommand ConeDrive::plan_arc(const std::vector<Point2D> & points)
+{
+  if (use_lane_follow_) {
+    return follow_lane(cluster_centers(points));
+  }
+  return planner_.select_best_arc(
+    bridge_cone_gaps(points, gap_bridge_max_, gap_bridge_step_), prev_curvature_);
+}
+
+ArcCommand ConeDrive::follow_lane(const std::vector<Point2D> & cones)
+{
+  const LaneTarget target = find_lane_target(cones, lane_config_);
+  double raw = heading_hold_curvature(yaw_est_, lane_config_.heading_hold_gain);
+  if (target.aim) {
+    raw = lane_curvature(*target.aim, lane_config_.min_lookahead);
+    yaw_est_ = 0.0;
+  }
+  raw += repulsion_curvature(cones, lane_config_);
+  const double blended = lane_smoothing_ * raw + (1.0 - lane_smoothing_) * prev_curvature_;
+  const double kappa = std::clamp(blended, -max_curvature_, max_curvature_);
+  RCLCPP_INFO_THROTTLE(
+    this->get_logger(), *this->get_clock(), 500,
+    "lane sides=%d kappa=%.2f yaw=%.2f", target.sides, kappa, yaw_est_);
+  return ArcCommand{kappa, 0.30};
 }
 
 bool ConeDrive::is_scan_timed_out() const
@@ -82,6 +134,42 @@ bool ConeDrive::is_scan_timed_out() const
     return true;
   }
   return (this->now() - last_scan_time_).seconds() > scan_timeout_;
+}
+
+bool ConeDrive::is_turning() const
+{
+  const bool in_turn_phase = script_phase_ == 1 || script_phase_ == 3;
+  return script_enabled_ && state_ == TrackState::IN_TRACK && in_turn_phase;
+}
+
+double ConeDrive::turn_target_rad() const
+{
+  const double deg = (script_phase_ == 1) ? turn1_deg_ : turn2_deg_;
+  return deg * M_PI / 180.0 * turn_scale_;
+}
+
+void ConeDrive::begin_phase(int phase)
+{
+  script_phase_ = phase;
+  phase_distance_ = 0.0;
+  turn_progress_ = 0.0;
+  prev_curvature_ = 0.0;
+  RCLCPP_INFO(this->get_logger(), "Script phase -> %d", phase);
+}
+
+void ConeDrive::update_script_phase()
+{
+  if (!script_enabled_ || state_ != TrackState::IN_TRACK) {
+    return;
+  }
+  const bool turn_done = is_turning() && std::abs(turn_progress_) >= std::abs(turn_target_rad());
+  if (script_phase_ == 0 && phase_distance_ >= turn1_cones_ * cone_spacing_) {
+    begin_phase(1);
+  } else if (script_phase_ == 2 && phase_distance_ >= turn2_cones_ * cone_spacing_) {
+    begin_phase(3);
+  } else if (turn_done) {
+    begin_phase(script_phase_ + 1);
+  }
 }
 
 void ConeDrive::on_timer()
@@ -94,8 +182,13 @@ void ConeDrive::on_timer()
     }
     return;
   }
+  update_script_phase();
   const auto [linear_x, angular_z] = compute_active_command();
   publish_velocity(linear_x, angular_z);
+  yaw_est_ += angular_z * kControlPeriodSec;
+  if (is_turning()) {
+    turn_progress_ += angular_z * kControlPeriodSec;
+  }
   advance_distance_state(linear_x, kControlPeriodSec);
 }
 
@@ -154,11 +247,16 @@ void ConeDrive::update_track_state(const ScanSummary & summary)
 {
   if (state_ == TrackState::WAIT_TRACK) {
     if (summary.flank_left && summary.flank_right) {
+      yaw_est_ = 0.0;
       set_state(TrackState::IN_TRACK, "IN_TRACK");
     }
     return;
   }
   if (state_ == TrackState::IN_TRACK) {
+    if (is_turning()) {
+      no_cone_scans_ = 0;
+      return;
+    }
     no_cone_scans_ = (summary.near_front_count == 0) ? (no_cone_scans_ + 1) : 0;
     if (in_track_distance_ >= min_track_distance_ && no_cone_scans_ >= exit_confirm_scans_) {
       set_state(TrackState::EXITING, "EXITING");
@@ -180,6 +278,9 @@ std::pair<double, double> ConeDrive::compute_active_command() const
   if (state_ == TrackState::EXITING) {
     return {std::min(speed_max_, 0.18), 0.0};
   }
+  if (is_turning()) {
+    return {0.0, std::copysign(turn_speed_, turn_target_rad())};
+  }
   return compute_velocity_command(latest_arc_, latest_summary_.min_body_clearance);
 }
 
@@ -191,7 +292,8 @@ std::pair<double, double> ConeDrive::compute_entry_command() const
     const double heading = std::atan2(my, std::max(mx, 0.1));
     return {entry_speed_, std::clamp(1.5 * heading, -1.5, 1.5)};
   }
-  return {entry_speed_, 0.0};
+  const double hold = heading_hold_curvature(yaw_est_, lane_config_.heading_hold_gain);
+  return {entry_speed_, hold * entry_speed_};
 }
 
 std::pair<double, double> ConeDrive::compute_velocity_command(
@@ -216,6 +318,7 @@ void ConeDrive::advance_distance_state(double linear_x, double dt)
 {
   if (state_ == TrackState::IN_TRACK) {
     in_track_distance_ += linear_x * dt;
+    phase_distance_ += linear_x * dt;
   } else if (state_ == TrackState::EXITING) {
     exit_distance_ += linear_x * dt;
     if (exit_distance_ >= exit_clear_distance_) {
