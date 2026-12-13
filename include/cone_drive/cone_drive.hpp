@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "cone_drive/arc_planner.hpp"
+#include "cone_drive/cone_geometry.hpp"
+#include "cone_drive/lane_follower.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
@@ -43,6 +45,8 @@ public:
 private:
   void declare_parameters();
   void declare_driving_parameters();
+  void declare_lane_parameters();
+  void declare_script_parameters();
   void declare_planner_parameters();
   void on_scan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg);
   void on_timer();
@@ -54,6 +58,13 @@ private:
   void update_track_state(const ScanSummary & summary);
   void set_state(TrackState next, const char * name);
 
+  void update_script_phase();
+  void begin_phase(int phase);
+  bool is_turning() const;
+  double turn_target_rad() const;
+
+  ArcCommand plan_arc(const std::vector<Point2D> & points);
+  ArcCommand follow_lane(const std::vector<Point2D> & cones);
   std::pair<double, double> compute_active_command() const;
   std::pair<double, double> compute_entry_command() const;
   std::pair<double, double> compute_velocity_command(
@@ -75,12 +86,31 @@ private:
   double min_track_distance_{1.20};
   double exit_clear_distance_{0.28};
   int exit_confirm_scans_{2};
+  double gap_bridge_max_{0.26};
+  double gap_bridge_step_{0.04};
+  bool use_lane_follow_{false};
+  double lane_smoothing_{0.6};
+  double max_curvature_{3.2};
+  LaneConfig lane_config_;
+
+  bool script_enabled_{true};
+  double cone_spacing_{0.20};
+  double turn1_cones_{3.0};
+  double turn2_cones_{4.0};
+  double turn1_deg_{-90.0};
+  double turn2_deg_{90.0};
+  double turn_speed_{0.8};
+  double turn_scale_{1.0};
+  int script_phase_{0};
+  double phase_distance_{0.0};
+  double turn_progress_{0.0};
 
   ArcPlanner planner_;
   TrackState state_{TrackState::WAIT_TRACK};
   bool has_scan_{false};
   rclcpp::Time last_scan_time_{0, 0, RCL_ROS_TIME};
   double prev_curvature_{0.0};
+  double yaw_est_{0.0};
   ArcCommand latest_arc_;
   ScanSummary latest_summary_;
   int no_cone_scans_{0};
